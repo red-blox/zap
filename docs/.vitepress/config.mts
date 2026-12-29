@@ -35,6 +35,7 @@ const sidebar = [
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   title: "Zap",
+  base: "/zap",
   description: "A lightning fast, type-safe, and easy to use networking solution for Roblox.",
   themeConfig: {
     // https://vitepress.dev/reference/default-theme-config
