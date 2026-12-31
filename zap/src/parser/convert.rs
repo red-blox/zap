@@ -22,12 +22,16 @@ pub const MAX_UNRELIABLE_SIZE: usize = 998;
 struct Converter<'src> {
 	config: SyntaxConfig<'src>,
 	tydecls: HashMap<String, SyntaxTyDecl<'src>>,
-	resolved_tys: HashMap<String, Rc<RefCell<Ty<'src>>>>,
 	all_tydecls: HashMap<String, TyDecl<'src>>,
-	current_tydecl: Option<SyntaxTyDecl<'src>>,
 	path: Vec<&'src str>,
 
 	reports: Vec<Report<'src>>,
+}
+
+#[derive(Clone, Copy)]
+struct TypeScope<'path, 'src> {
+	path: &'path [&'src str],
+	declaration: Option<SyntaxIdentifier<'src>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +48,7 @@ impl<'src> Converter<'src> {
 			config,
 			tydecls: HashMap::new(),
 			all_tydecls: HashMap::new(),
-			current_tydecl: None,
 			path: Vec::new(),
-			resolved_tys: Default::default(),
 
 			reports: Vec::new(),
 		}
@@ -118,16 +120,7 @@ impl<'src> Converter<'src> {
 			});
 
 			for tydecl in current_tydecls {
-				let tydecl = self.tydecl(tydecl);
-				self.all_tydecls.insert(
-					self.path
-						.iter()
-						.copied()
-						.chain(std::iter::once(tydecl.name))
-						.collect::<Vec<_>>()
-						.join("."),
-					tydecl,
-				);
+				self.tydecl(&self.path.clone(), tydecl);
 			}
 
 			let mut push_ns_entry = |this: &mut Self, data: NamespaceEntry<'src>| {
@@ -573,6 +566,11 @@ impl<'src> Converter<'src> {
 	}
 
 	fn evdecl(&mut self, evdecl: &SyntaxEvDecl<'src>, id: usize) -> EvDecl<'src> {
+		let path = self.path.clone();
+		let scope = TypeScope {
+			path: &path,
+			declaration: None,
+		};
 		if let Some(syntax_parameters) = &evdecl.data {
 			self.check_duplicate_parameters(syntax_parameters);
 		}
@@ -597,7 +595,10 @@ impl<'src> Converter<'src> {
 				.map(|(identifier, ty)| {
 					let name = identifier.map(|identifier| identifier.name);
 
-					Parameter { name, ty: self.ty(ty) }
+					Parameter {
+						name,
+						ty: self.ty(scope, ty),
+					}
 				})
 				.collect::<Vec<_>>()
 		});
@@ -650,6 +651,11 @@ impl<'src> Converter<'src> {
 	}
 
 	fn fndecl(&mut self, fndecl: &SyntaxFnDecl<'src>, client_id: usize, server_id: usize) -> FnDecl<'src> {
+		let path = self.path.clone();
+		let scope = TypeScope {
+			path: &path,
+			declaration: None,
+		};
 		if let Some(syntax_parameters) = &fndecl.args {
 			self.check_duplicate_parameters(syntax_parameters);
 		}
@@ -673,7 +679,10 @@ impl<'src> Converter<'src> {
 				.map(|(identifier, ty)| {
 					let name = identifier.map(|identifier| identifier.name);
 
-					Parameter { name, ty: self.ty(ty) }
+					Parameter {
+						name,
+						ty: self.ty(scope, ty),
+					}
 				})
 				.collect::<Vec<_>>()
 		});
@@ -682,7 +691,7 @@ impl<'src> Converter<'src> {
 			parameters
 				.parameters
 				.iter()
-				.map(|(_, ty)| self.ty(ty))
+				.map(|(_, ty)| self.ty(scope, ty))
 				.collect::<Vec<_>>()
 		});
 
@@ -697,62 +706,57 @@ impl<'src> Converter<'src> {
 		}
 	}
 
-	/// Finds the type declaration a name refers to from the current namespace,
-	/// looking in the current namespace first and then in each enclosing one,
-	/// up to the top level. Returns the scope it was declared in along with it.
-	fn lookup_tydecl(&self, name: &str) -> Option<(Vec<&'src str>, SyntaxTyDecl<'src>)> {
-		(0..=self.path.len()).rev().find_map(|len| {
-			let scope = &self.path[..len];
-			let key = scope
+	/// Search the current namespace, then its enclosing namespaces.
+	fn lookup_tydecl(&self, path: &[&'src str], name: &str) -> Option<(usize, String)> {
+		(0..=path.len()).rev().find_map(|len| {
+			let key = path[..len]
 				.iter()
 				.copied()
 				.chain(std::iter::once(name))
 				.collect::<Vec<_>>()
 				.join(".");
-
-			self.tydecls.get(&key).map(|tydecl| (scope.to_vec(), tydecl.clone()))
+			self.tydecls.contains_key(&key).then_some((len, key))
 		})
 	}
 
-	fn tydecl(&mut self, tydecl: &SyntaxTyDecl<'src>) -> TyDecl<'src> {
-		let key = self
-			.path
+	fn tydecl(&mut self, path: &[&'src str], syntax: &SyntaxTyDecl<'src>) -> TyDecl<'src> {
+		let key = path
 			.iter()
 			.copied()
-			.chain(std::iter::once(tydecl.name.name))
+			.chain(std::iter::once(syntax.name.name))
 			.collect::<Vec<_>>()
 			.join(".");
 
-		let recursion_type = self.ty_recursion_kind(&key, &tydecl.ty, &mut HashSet::new());
-
-		let ty = if let Some(ty) = self.resolved_tys.get(&*key) {
-			ty.clone()
-		} else {
-			if let TyRecursionKind::Unbounded(ref_ty) = recursion_type {
-				self.report(Report::AnalyzeUnboundedRecursiveType {
-					decl_span: tydecl.span(),
-					use_span: ref_ty.span(),
-				});
-			}
-
-			let cache_ty = Rc::new(RefCell::new(Ty::Opt(Box::new(Ty::Unknown))));
-			self.resolved_tys.insert(key, cache_ty.clone());
-			self.current_tydecl = Some(tydecl.clone());
-			let ty = self.ty(&tydecl.ty);
-			self.current_tydecl = None;
-			cache_ty.replace(ty);
-			cache_ty
-		};
-
-		TyDecl {
-			name: tydecl.name.name,
-			ty,
-			path: self.path.clone(),
-			inline: recursion_type == TyRecursionKind::None,
+		if let Some(tydecl) = self.all_tydecls.get(&key) {
+			return tydecl.clone();
 		}
+
+		let recursion = self.ty_recursion_kind(path, &key, &syntax.ty, &mut HashSet::new());
+		if let TyRecursionKind::Unbounded(ref_ty) = recursion {
+			self.report(Report::AnalyzeUnboundedRecursiveType {
+				decl_span: syntax.span(),
+				use_span: ref_ty.span(),
+			});
+		}
+
+		let tydecl = TyDecl {
+			name: syntax.name.name,
+			ty: Rc::new(RefCell::new(Ty::Opt(Box::new(Ty::Unknown)))),
+			path: path.to_vec(),
+			inline: recursion == TyRecursionKind::None,
+		};
+		self.all_tydecls.insert(key, tydecl.clone());
+
+		let scope = TypeScope {
+			path,
+			declaration: Some(syntax.name),
+		};
+		let ty = self.ty(scope, &syntax.ty);
+		tydecl.ty.replace(ty);
+		tydecl
 	}
 
-	fn ty(&mut self, ty: &SyntaxTy<'src>) -> Ty<'src> {
+	fn ty(&mut self, scope: TypeScope<'_, 'src>, ty: &SyntaxTy<'src>) -> Ty<'src> {
 		match &ty.kind {
 			SyntaxTyKind::Num(numty, range) => Ty::Num(
 				*numty,
@@ -782,7 +786,7 @@ impl<'src> Converter<'src> {
 			),
 
 			SyntaxTyKind::Vector(x_ty, y_ty, z_ty) => {
-				match self.ty(x_ty) {
+				match self.ty(scope, x_ty) {
 					Ty::Num(numty, _) => {
 						if let NumTy::F64 = numty {
 							self.report(Report::AnalyzeOversizeVectorComponent {
@@ -800,7 +804,7 @@ impl<'src> Converter<'src> {
 						},
 					}),
 				};
-				match self.ty(y_ty) {
+				match self.ty(scope, y_ty) {
 					Ty::Num(numty, _) => {
 						if let NumTy::F64 = numty {
 							self.report(Report::AnalyzeOversizeVectorComponent {
@@ -819,7 +823,7 @@ impl<'src> Converter<'src> {
 					}),
 				};
 				if let Some(z_ty) = z_ty {
-					match self.ty(z_ty) {
+					match self.ty(scope, z_ty) {
 						Ty::Num(numty, _) => {
 							if let NumTy::F64 = numty {
 								self.report(Report::AnalyzeOversizeVectorComponent {
@@ -840,21 +844,21 @@ impl<'src> Converter<'src> {
 				}
 
 				Ty::Vector(
-					Box::new(self.ty(x_ty)),
-					Box::new(self.ty(y_ty)),
-					z_ty.as_ref().map(|z_ty| Box::new(self.ty(z_ty))),
+					Box::new(self.ty(scope, x_ty)),
+					Box::new(self.ty(scope, y_ty)),
+					z_ty.as_ref().map(|z_ty| Box::new(self.ty(scope, z_ty))),
 				)
 			}
 
 			SyntaxTyKind::Arr(ty, len) => Ty::Arr(
-				Box::new(self.ty(ty)),
+				Box::new(self.ty(scope, ty)),
 				len.map(|len| self.checked_range_within(&len, 0.0, u16::MAX as f64))
 					.unwrap_or_default(),
 			),
 
 			SyntaxTyKind::Map(key, val) => {
-				let key_ty = self.ty(key);
-				let val_ty = self.ty(val);
+				let key_ty = self.ty(scope, key);
+				let val_ty = self.ty(scope, val);
 
 				if let Ty::Opt(_) = key_ty {
 					self.report(Report::AnalyzeInvalidOptionalType {
@@ -866,17 +870,17 @@ impl<'src> Converter<'src> {
 			}
 
 			SyntaxTyKind::Set(key) => {
-				let key_ty = self.ty(key);
+				let key_ty = self.ty(scope, key);
 
 				Ty::Set(Box::new(key_ty))
 			}
 
 			SyntaxTyKind::Opt(ty) => {
 				if let SyntaxTyKind::Or(tys) = &ty.kind {
-					return self.or_ty(tys, true);
+					return self.or_ty(scope, tys, true);
 				}
 
-				let parsed_ty = self.ty(ty);
+				let parsed_ty = self.ty(scope, ty);
 
 				if let Ty::Opt(_) = parsed_ty {
 					self.report(Report::AnalyzeInvalidOptionalType {
@@ -900,7 +904,7 @@ impl<'src> Converter<'src> {
 				"unknown" => Ty::Opt(Box::new(Ty::Unknown)),
 
 				_ => {
-					let Some((scope, tydecl)) = self.lookup_tydecl(ref_ty.name) else {
+					let Some((len, key)) = self.lookup_tydecl(scope.path, ref_ty.name) else {
 						self.report(Report::AnalyzeUnknownTypeRef {
 							span: ref_ty.span(),
 							name: Cow::Borrowed(ref_ty.name),
@@ -909,10 +913,12 @@ impl<'src> Converter<'src> {
 						return Ty::Opt(Box::new(Ty::Unknown));
 					};
 
-					// a type from an enclosing scope resolves its own references from that scope
-					let path = std::mem::replace(&mut self.path, scope);
-					let tydecl = self.tydecl(&tydecl);
-					self.path = path;
+					let tydecl = if let Some(tydecl) = self.all_tydecls.get(&key) {
+						tydecl.clone()
+					} else {
+						let syntax = self.tydecls[&key].clone();
+						self.tydecl(&scope.path[..len], &syntax)
+					};
 					if tydecl.inline {
 						(*tydecl.ty.borrow()).clone()
 					} else {
@@ -922,7 +928,7 @@ impl<'src> Converter<'src> {
 			},
 
 			SyntaxTyKind::Path(raw_path) => {
-				let path = self
+				let path = scope
 					.path
 					.iter()
 					.copied()
@@ -946,9 +952,9 @@ impl<'src> Converter<'src> {
 				}
 			}
 
-			SyntaxTyKind::Enum(enum_ty) => Ty::Enum(self.enum_ty(enum_ty)),
+			SyntaxTyKind::Enum(enum_ty) => Ty::Enum(self.enum_ty(scope, enum_ty)),
 
-			SyntaxTyKind::Struct(struct_ty) => Ty::Struct(self.struct_ty(struct_ty)),
+			SyntaxTyKind::Struct(struct_ty) => Ty::Struct(self.struct_ty(scope, struct_ty)),
 
 			SyntaxTyKind::Instance(old, instance_ty) => {
 				if *old {
@@ -962,11 +968,11 @@ impl<'src> Converter<'src> {
 				Ty::Instance(instance_ty.as_ref().map(|ty| ty.name))
 			}
 
-			SyntaxTyKind::Or(or_tys) => self.or_ty(or_tys, false),
+			SyntaxTyKind::Or(or_tys) => self.or_ty(scope, or_tys, false),
 		}
 	}
 
-	fn enum_ty(&mut self, ty: &SyntaxEnum<'src>) -> Enum<'src> {
+	fn enum_ty(&mut self, scope: TypeScope<'_, 'src>, ty: &SyntaxEnum<'src>) -> Enum<'src> {
 		let span = ty.span();
 
 		match &ty.kind {
@@ -996,7 +1002,7 @@ impl<'src> Converter<'src> {
 							});
 						}
 
-						(variant_name.name, self.struct_ty(variant_struct))
+						(variant_name.name, self.struct_ty(scope, variant_struct))
 					})
 					.collect();
 
@@ -1008,17 +1014,17 @@ impl<'src> Converter<'src> {
 		}
 	}
 
-	fn struct_ty(&mut self, ty: &SyntaxStruct<'src>) -> Struct<'src> {
+	fn struct_ty(&mut self, scope: TypeScope<'_, 'src>, ty: &SyntaxStruct<'src>) -> Struct<'src> {
 		let mut fields = Vec::new();
 
 		for (field, ty) in ty.fields.iter() {
-			fields.push((field.name, self.ty(ty)));
+			fields.push((field.name, self.ty(scope, ty)));
 		}
 
 		Struct { fields }
 	}
 
-	fn or_ty(&mut self, or_tys: &Vec<SyntaxTy<'src>>, optional: bool) -> Ty<'src> {
+	fn or_ty(&mut self, scope: TypeScope<'_, 'src>, or_tys: &Vec<SyntaxTy<'src>>, optional: bool) -> Ty<'src> {
 		let mut tys = vec![];
 
 		let mut used_tys = HashMap::new();
@@ -1035,14 +1041,14 @@ impl<'src> Converter<'src> {
 				continue;
 			}
 
-			let ty = self.ty(syntax_ty);
-			if let Some(curr_tydecl) = &self.current_tydecl
+			let ty = self.ty(scope, syntax_ty);
+			if let Some(curr_tydecl) = scope.declaration
 				&& let Ty::Ref(tydecl) = &ty
-				&& tydecl.path == self.path
-				&& tydecl.name == curr_tydecl.name.name
+				&& tydecl.path == scope.path
+				&& tydecl.name == curr_tydecl.name
 			{
 				self.report(Report::AnalyzeRecursiveOr {
-					decl_span: curr_tydecl.name.span(),
+					decl_span: curr_tydecl.span(),
 					usage_span: syntax_ty.span(),
 				});
 				continue;
@@ -1104,6 +1110,7 @@ impl<'src> Converter<'src> {
 
 	fn ty_recursion_kind(
 		&self,
+		scope: &[&'src str],
 		target_path: &str,
 		ty: &SyntaxTy<'src>,
 		searched: &mut HashSet<String>,
@@ -1114,65 +1121,58 @@ impl<'src> Converter<'src> {
 
 				// if array does not have a min size of 0, it is unbounded
 				if len.min().is_some_and(|min| min != 0.0) {
-					self.ty_recursion_kind(target_path, ty, searched)
+					self.ty_recursion_kind(scope, target_path, ty, searched)
 				} else {
 					TyRecursionKind::None
 				}
 			}
 
 			SyntaxTyKind::Ref(ref_ty) => {
-				let Some((scope, tydecl)) = self.lookup_tydecl(ref_ty.name) else {
+				let Some((len, key)) = self.lookup_tydecl(scope, ref_ty.name) else {
 					return TyRecursionKind::None;
 				};
 
-				let key = scope
-					.iter()
-					.copied()
-					.chain(std::iter::once(ref_ty.name))
-					.collect::<Vec<_>>()
-					.join(".");
-
 				if key == target_path {
 					TyRecursionKind::Unbounded(*ref_ty)
-				} else if searched.contains(&key) {
-					TyRecursionKind::None
+				} else if searched.insert(key.clone()) {
+					self.ty_recursion_kind(&scope[..len], target_path, &self.tydecls[&key].ty, searched)
 				} else {
-					searched.insert(key);
-					self.ty_recursion_kind(target_path, &tydecl.ty, searched)
+					TyRecursionKind::None
 				}
 			}
 
 			SyntaxTyKind::Path(path) => {
-				let path = self
-					.path
-					.iter()
-					.copied()
-					.chain(path.iter().map(|i| i.name))
-					.collect::<Vec<_>>()
-					.join(".");
+				let resolved_path: Vec<_> = scope.iter().copied().chain(path.iter().map(|i| i.name)).collect();
+				let key = resolved_path.join(".");
 
-				if searched.contains(&path) {
-					TyRecursionKind::None
-				} else if let Some(tydecl) = self.tydecls.get(&path) {
-					searched.insert(path);
-					self.ty_recursion_kind(target_path, &tydecl.ty, searched)
+				if key == target_path {
+					TyRecursionKind::Unbounded(*path.last().unwrap())
+				} else if let Some(tydecl) = self.tydecls.get(&key)
+					&& searched.insert(key)
+				{
+					self.ty_recursion_kind(
+						&resolved_path[..resolved_path.len() - 1],
+						target_path,
+						&tydecl.ty,
+						searched,
+					)
 				} else {
 					TyRecursionKind::None
 				}
 			}
 
-			SyntaxTyKind::Enum(enum_ty) => self.enum_recursion_kind(target_path, enum_ty, searched),
-			SyntaxTyKind::Struct(struct_ty) => self.struct_recursion_kind(target_path, struct_ty, searched),
-			SyntaxTyKind::Set(key_ty) => self.ty_recursion_kind(target_path, key_ty, searched),
+			SyntaxTyKind::Enum(enum_ty) => self.enum_recursion_kind(scope, target_path, enum_ty, searched),
+			SyntaxTyKind::Struct(struct_ty) => self.struct_recursion_kind(scope, target_path, struct_ty, searched),
+			SyntaxTyKind::Set(key_ty) => self.ty_recursion_kind(scope, target_path, key_ty, searched),
 			SyntaxTyKind::Or(tys) => tys
 				.iter()
-				.find_map(|ty| match self.ty_recursion_kind(target_path, ty, searched) {
+				.find_map(|ty| match self.ty_recursion_kind(scope, target_path, ty, searched) {
 					TyRecursionKind::None => None,
 					kind => Some(kind),
 				})
 				.unwrap_or(TyRecursionKind::None),
 
-			SyntaxTyKind::Opt(ty) => match self.ty_recursion_kind(target_path, ty, searched) {
+			SyntaxTyKind::Opt(ty) => match self.ty_recursion_kind(scope, target_path, ty, searched) {
 				TyRecursionKind::None => TyRecursionKind::None,
 				// it is bounded because it's optional
 				_ => TyRecursionKind::Recursive,
@@ -1184,6 +1184,7 @@ impl<'src> Converter<'src> {
 
 	fn enum_recursion_kind(
 		&self,
+		scope: &[&'src str],
 		target_path: &str,
 		ty: &SyntaxEnum<'src>,
 		searched: &mut HashSet<String>,
@@ -1195,7 +1196,7 @@ impl<'src> Converter<'src> {
 				let mut kind = TyRecursionKind::None;
 
 				for variant in variants.iter() {
-					match self.struct_recursion_kind(target_path, &variant.1, searched) {
+					match self.struct_recursion_kind(scope, target_path, &variant.1, searched) {
 						TyRecursionKind::Unbounded(ident) => return TyRecursionKind::Unbounded(ident),
 						TyRecursionKind::Recursive => kind = TyRecursionKind::Recursive,
 						TyRecursionKind::None => {}
@@ -1209,6 +1210,7 @@ impl<'src> Converter<'src> {
 
 	fn struct_recursion_kind(
 		&self,
+		scope: &[&'src str],
 		target_path: &str,
 		ty: &SyntaxStruct<'src>,
 		searched: &mut HashSet<String>,
@@ -1216,7 +1218,7 @@ impl<'src> Converter<'src> {
 		let mut kind = TyRecursionKind::None;
 
 		for field in ty.fields.iter() {
-			match self.ty_recursion_kind(target_path, &field.1, searched) {
+			match self.ty_recursion_kind(scope, target_path, &field.1, searched) {
 				TyRecursionKind::Unbounded(ident) => return TyRecursionKind::Unbounded(ident),
 				TyRecursionKind::Recursive => kind = TyRecursionKind::Recursive,
 				TyRecursionKind::None => {}
