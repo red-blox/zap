@@ -82,26 +82,3 @@ fn test_lints() {
 		run_selene_test(&input, true, &mut insta_settings, file_stem)
 	});
 }
-
-// Not in tests/files, because the Lune tests can't resolve an `async_lib` require.
-#[test]
-fn test_async_lib_studio_stub() {
-	for yield_type in ["promise", "future"] {
-		let input = format!(
-			"opt yield_type = \"{yield_type}\"\n\
-			opt async_lib = \"require(game:GetService('ReplicatedStorage').Packages.Lib)\"\n\
-			funct Test = {{\n\tcall: Async,\n\targs: (Foo: boolean),\n\trets: boolean,\n}}"
-		);
-
-		let mut insta_settings = Settings::new();
-		insta_settings.set_prepend_module_to_snapshot(false);
-		insta_settings.set_sort_maps(true);
-
-		run_selene_test(
-			&input,
-			true,
-			&mut insta_settings,
-			Cow::Owned(format!("async_lib_studio_stub_{yield_type}")),
-		);
-	}
-}

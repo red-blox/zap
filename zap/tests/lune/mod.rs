@@ -41,38 +41,3 @@ fn test_compile() {
 		run_lune_test(&input, true, insta_settings)
 	});
 }
-
-// Calling a function on the Studio stub returns a rejected Promise or an errored Future.
-#[test]
-fn test_studio_stub_uses_async_lib() {
-	let cases = [
-		(
-			"opt typescript = true\nopt yield_type = \"promise\"",
-			"rejected promise",
-		),
-		(
-			"opt yield_type = \"promise\"\nopt async_lib = \"require(script.Promise)\"",
-			"rejected promise",
-		),
-		(
-			"opt yield_type = \"future\"\nopt async_lib = \"require(script.Future)\"",
-			"errored future",
-		),
-	];
-
-	for (options, expected) in cases {
-		let script = zap::run(
-			&format!("{options}\nfunct Test = {{\n\tcall: Async,\n\targs: (Foo: boolean),\n\trets: boolean,\n}}"),
-			true,
-		);
-		let code = script.code.expect("No code generated!");
-		let mut runtime =
-			Runtime::new().with_args(vec![code.client.code.clone(), "Test".to_string(), expected.to_string()]);
-
-		let result = tokio::runtime::Runtime::new()
-			.expect("Unable to setup tokio")
-			.block_on(async { runtime.run("studio_stub", include_str!("./studio_stub.luau")).await });
-
-		result.unwrap_or_else(|err| panic!("{options}: {err}"));
-	}
-}

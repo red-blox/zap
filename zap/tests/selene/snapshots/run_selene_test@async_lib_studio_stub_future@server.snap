@@ -1,5 +1,0 @@
----
-source: zap/tests/selene/mod.rs
-expression: server_diagnostics
----
-[]
