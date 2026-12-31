@@ -1484,7 +1484,6 @@ impl<'src> ClientOutput<'src> {
 
 		self.push(include_str!("base.luau"));
 
-		// Before the Studio stub, which returns early and also uses the async library
 		self.push_async_lib();
 
 		self.push_studio();
