@@ -57,6 +57,18 @@ impl<'src> ClientOutput<'src> {
 		}
 	}
 
+	fn push_async_lib(&mut self) {
+		if self.config.fndecls().is_empty() {
+			return;
+		}
+
+		if self.config.typescript && self.config.yield_type == YieldType::Promise {
+			self.push_line("local Promise = _G[script].Promise")
+		} else if !self.config.async_lib.is_empty() {
+			self.push_line(&format!("local {} = {}", self.config.yield_type, self.config.async_lib))
+		}
+	}
+
 	fn push_studio(&mut self) {
 		self.push_line("if not RunService:IsRunning() then");
 		self.indent();
@@ -801,12 +813,6 @@ impl<'src> ClientOutput<'src> {
 
 		if !self.config.fndecls().is_empty() {
 			self.push_line("local function_call_id = 0");
-
-			if self.config.typescript && self.config.yield_type == YieldType::Promise {
-				self.push_line("local Promise = _G[script].Promise")
-			} else if !self.config.async_lib.is_empty() {
-				self.push_line(&format!("local {} = {}", self.config.yield_type, self.config.async_lib))
-			}
 		}
 
 		for evdecl in self
@@ -1477,6 +1483,8 @@ impl<'src> ClientOutput<'src> {
 		};
 
 		self.push(include_str!("base.luau"));
+
+		self.push_async_lib();
 
 		self.push_studio();
 
