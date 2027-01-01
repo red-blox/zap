@@ -206,7 +206,11 @@ impl<'src> ServerOutput<'src> {
 
 		self.push_line("for player, outgoing in player_map do");
 		self.indent();
-		self.push_line("if outgoing.used > 0 then");
+		self.push_line("if player.Parent ~= Players then");
+		self.indent();
+		self.push_line("player_map[player] = nil");
+		self.dedent();
+		self.push_line("elseif outgoing.used > 0 then");
 		self.indent();
 		self.push_line("local buff = buffer.create(outgoing.used)");
 		self.push_line("buffer.copy(buff, 0, outgoing.buff, 0, outgoing.used)");
@@ -540,7 +544,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_stmts(statements);
 			}
 
-			self.push_line("player_map[player_2] = save()");
+			self.push_line("save_player(player_2)");
 
 			self.dedent();
 			self.push_line(&format!("end, player, call_id, {values})"));
@@ -567,7 +571,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_stmts(statements);
 			}
 
-			self.push_line("player_map[player] = save()");
+			self.push_line("save_player(player)");
 		}
 
 		self.dedent();
@@ -661,7 +665,7 @@ impl<'src> ServerOutput<'src> {
 			self.dedent();
 			self.push_line("end");
 			self.push_line(&format!("{last} = order_id"));
-			self.push_line("player_map[player] = save()");
+			self.push_line("save_player(player)");
 			self.push_line("load(saved)");
 		}
 
@@ -805,7 +809,7 @@ impl<'src> ServerOutput<'src> {
 			UNRELIABLE_ORDER_NUMTY.max() + 1.0
 		));
 		self.push_line(&format!("outgoing_ids[{id}] = order_id"));
-		self.push_line(&format!("player_map[{player}] = save()"));
+		self.push_line(&format!("save_player({player})"));
 		self.push_line("load(saved)");
 		self.push_line(&format!(
 			"buffer.write{UNRELIABLE_ORDER_NUMTY}(buff, order_id_apos, order_id)"
@@ -853,7 +857,7 @@ impl<'src> ServerOutput<'src> {
 		}
 
 		match ev.evty {
-			EvType::Reliable => self.push_line(&format!("player_map[{player}] = save()")),
+			EvType::Reliable => self.push_line(&format!("save_player({player})")),
 			EvType::Unreliable(ordered) => {
 				self.push_line("local buff = buffer.create(outgoing_used)");
 				self.push_line("buffer.copy(buff, 0, outgoing_buff, 0, outgoing_used)");
@@ -920,7 +924,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_line("alloc(used)");
 				self.push_line("buffer.copy(outgoing_buff, outgoing_apos, buff, 0, used)");
 				self.push_line("table.move(inst, 1, #inst, #outgoing_inst + 1, outgoing_inst)");
-				self.push_line("player_map[player] = save()");
+				self.push_line("save_player(player)");
 				self.dedent();
 				self.push_line("end");
 			}
@@ -1004,7 +1008,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_line("alloc(used)");
 				self.push_line("buffer.copy(outgoing_buff, outgoing_apos, buff, 0, used)");
 				self.push_line("table.move(inst, 1, #inst, #outgoing_inst + 1, outgoing_inst)");
-				self.push_line("player_map[player] = save()");
+				self.push_line("save_player(player)");
 				self.dedent();
 				self.push_line("end");
 				self.dedent();
@@ -1089,7 +1093,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_line("alloc(used)");
 				self.push_line("buffer.copy(outgoing_buff, outgoing_apos, buff, 0, used)");
 				self.push_line("table.move(inst, 1, #inst, #outgoing_inst + 1, outgoing_inst)");
-				self.push_line("player_map[player] = save()");
+				self.push_line("save_player(player)");
 				self.dedent();
 				self.push_line("end");
 			}
@@ -1168,7 +1172,7 @@ impl<'src> ServerOutput<'src> {
 				self.push_line("alloc(used)");
 				self.push_line("buffer.copy(outgoing_buff, outgoing_apos, buff, 0, used)");
 				self.push_line("table.move(inst, 1, #inst, #outgoing_inst + 1, outgoing_inst)");
-				self.push_line("player_map[player] = save()");
+				self.push_line("save_player(player)");
 				self.dedent();
 				self.push_line("end");
 			}
@@ -1599,6 +1603,16 @@ impl<'src> ServerOutput<'src> {
 		self.push_line("else");
 		self.indent();
 		self.push_line("load_empty()");
+		self.dedent();
+		self.push_line("end");
+		self.dedent();
+		self.push_line("end");
+		self.push("\n");
+		self.push_line("local function save_player(player: Player)");
+		self.indent();
+		self.push_line("if player.Parent == Players then");
+		self.indent();
+		self.push_line("player_map[player] = save()");
 		self.dedent();
 		self.push_line("end");
 		self.dedent();
